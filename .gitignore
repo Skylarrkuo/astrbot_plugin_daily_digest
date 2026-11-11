@@ -1,0 +1,45 @@
+# Python / tooling caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local environments and secrets
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Runtime data and packaged builds
+/data/
+/media/
+/dist/
+/build/
+*.zip
+*.log
+*.tmp
+
+# Local design outputs, prompts and development notes
+/design/
+/output/
+/tmp/
+/REVIEW.md
+/AGENTS.md
+/CLAUDE.md
+/.agents/
+/.codex/
+/.claude/
+/.cursor/
+/_scratch/
+/_preview*.py
+/_check*.py
+
+# Editor / OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

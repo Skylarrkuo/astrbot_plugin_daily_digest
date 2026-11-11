@@ -1,0 +1,6 @@
+target-version = "py310"
+line-length = 100
+
+[lint]
+# 机器人插件需要尽量兜底，避免单个平台的异常导致整个插件崩溃
+ignore = ["BLE001"]

@@ -1,0 +1,15 @@
+name: astrbot_plugin_daily_digest
+display_name: 每日资讯推送
+short_desc: 图片 / 文字推送 60 秒新闻、AI 热榜、金价与 Epic 限免，支持订阅
+desc: >-
+  每天按设定时间推送「60 秒读懂世界」「AI HOT 热榜」「今日金价」「Epic 限免」，
+  支持官方原图、本地中文卡片与文字切换，也可随时手动查询。支持多时间、多板块开关，
+  推送目标既可以由群/私聊自助订阅，也可以在插件配置里手动指定。
+version: 1.3.0
+author: Skylarrkuo
+repo: https://github.com/Skylarrkuo/astrbot_plugin_daily_digest
+support_platforms:
+  - aiocqhttp
+  - qq_official
+  - weixin_oc
+astrbot_version: ">=4.19.4,<5"
