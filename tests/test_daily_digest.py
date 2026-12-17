@@ -115,13 +115,14 @@ class DigestTests(unittest.IsolatedAsyncioTestCase):
             plugin.DailyDigestPlugin, "_resolve_data_dir", return_value=self.data_dir
         ).start()
         patch.object(plugin.DailyDigestPlugin, "_ensure_scheduler").start()
+        # 重载时构造函数就会清理 14 天前的记录，需要在初始化前固定时钟。
+        self.now = datetime(2026, 11, 11, 8, 0, tzinfo=timezone(timedelta(hours=8)))
+        patch.object(plugin.DailyDigestPlugin, "_now", lambda instance: self.now).start()
         patch.object(plugin.asyncio, "sleep", new=AsyncMock()).start()
         self.context = types.SimpleNamespace(send_message=AsyncMock(return_value=True))
         self.p = plugin.DailyDigestPlugin(
             self.context, {"news60s_image": False, "other_images": False, "enable_epic": False}
         )
-        self.now = datetime(2026, 11, 11, 8, 0, tzinfo=timezone(timedelta(hours=8)))
-        self.p._now = lambda: self.now
         self.addAsyncCleanup(self.p.terminate)
 
     def transport(self, handler):
@@ -129,6 +130,106 @@ class DigestTests(unittest.IsolatedAsyncioTestCase):
 
     async def collect(self, handler):
         return "\n".join([text async for text in handler(Event())])
+
+    async def test_reset_commands_are_independent(self):
+        event = Event()
+        event.message_str = "/订阅重置"
+        reply = await anext(self.p.cmd_subscribe_resets(event))
+        self.assertIn("Codex、Antigravity、Claude、Grok Bot", reply)
+        self.assertEqual(self.p._all_targets(), {})
+        await self.collect(self.p.cmd_subscribe)
+        event.message_str = "/退订重置 grok bot，Claude Antigravity"
+        await anext(self.p.cmd_unsubscribe_resets(event))
+        self.assertIn("AI 重置提醒：Codex\n", await self.collect(self.p.cmd_status))
+        event.message_str = "/退订重置 unknown"
+        self.assertIn("请选择", await anext(self.p.cmd_unsubscribe_resets(event)))
+        self.assertIn(event.unified_msg_origin, self.p._resets)
+        event.message_str = "/退订重置"
+        await anext(self.p.cmd_unsubscribe_resets(event))
+        self.assertFalse(self.p._resets)
+        self.assertIn(event.unified_msg_origin, self.p._all_targets())
+        self.p._get_json = AsyncMock()
+        await self.p._poll_resets()
+        self.p._get_json.assert_not_awaited()
+
+    async def test_reset_history_confirmation_and_restart(self):
+        event = Event()
+        event.message_str = "/订阅重置 Codex"
+        self.p._change_resets(event, True)
+        old = {"id": "old", "status": "confirmed", "updatedAt": self.now.isoformat()}
+        new = {
+            "id": "new", "status": "announced", "label": "全员重置",
+            "updatedAt": (self.now + timedelta(minutes=1)).isoformat(),
+            "schedule": {"label": "北京时间 10:00"},
+        }
+        data = {"events": [old, new, dict(old, id="unknown", updatedAt=None)]}
+        requests = []
+
+        def handler(request):
+            requests.append(request.url.path)
+            return httpx.Response(200, json=data)
+
+        self.transport(handler)
+        await self.p._poll_resets()
+        await self.p._poll_resets()
+        self.assertEqual(requests, ["/api/v1/codex-resets/recent"])
+        send = self.context.send_message
+        send.assert_awaited_once()
+        text = send.await_args.args[1].chain[0]
+        self.assertIn("预告", text)
+        self.assertIn("北京时间 10:00", text)
+        self.assertNotIn("全员重置", text)
+        restored = plugin.DailyDigestPlugin(self.context)
+        self.addAsyncCleanup(restored.terminate)
+        restored._get_json = AsyncMock(return_value=data)
+        await restored._poll_resets()
+        send.assert_awaited_once()
+        new.update(status="confirmed", confirmationBasis="receipt_review")
+        restored._reset_due.clear()
+        await restored._poll_resets()
+        self.assertEqual(send.await_count, 2)
+        text = send.await_args.args[1].chain[0]
+        self.assertIn("已确认", text)
+        self.assertIn("到账反馈", text)
+        self.assertNotIn("10:00", text)
+
+    async def test_reset_retry_only_failed_session_and_product_isolation(self):
+        event = Event()
+        event.message_str = "/订阅重置 codex claude"
+        self.p._change_resets(event, True)
+        event.unified_msg_origin = "bot:FriendMessage:456"
+        self.p._change_resets(event, True)
+        data = {"events": [{
+            "id": "1", "type": "reset_credit", "status": "announced",
+            "updatedAt": (self.now + timedelta(seconds=10)).isoformat(),
+        }]}
+        self.p._get_json = AsyncMock(side_effect=[ValueError(), data, ValueError(), data])
+        send = self.p._send_messages = AsyncMock(side_effect=[True, False, True])
+        await self.p._poll_resets()
+        self.p._reset_due.clear()
+        await self.p._poll_resets()
+        self.assertEqual(send.await_count, 3)
+        self.assertEqual(send.await_args.args[0], event.unified_msg_origin)
+        self.assertIn("发重置卡", send.await_args.args[1][0])
+
+    async def test_reset_withdrawal_and_cancellation_during_send(self):
+        event = Event()
+        event.message_str = "/订阅重置 grok"
+        self.p._change_resets(event, True)
+        post = {"action": "withdraw", "publishedAt": "2026-11-11T01:00:00Z"}
+        data = {"events": [], "activities": [
+            dict(post, id="a"), dict(post, id="b"), dict(post, id="c", action=None),
+        ]}
+        self.p._get_json = AsyncMock(return_value=data)
+        self.p._send_messages = AsyncMock(side_effect=[True, asyncio.CancelledError()])
+        with self.assertRaises(asyncio.CancelledError):
+            await self.p._poll_resets()
+        restored = plugin.DailyDigestPlugin(self.context)
+        self.addAsyncCleanup(restored.terminate)
+        restored._get_json = AsyncMock(return_value=data)
+        await restored._poll_resets()
+        self.context.send_message.assert_awaited_once()
+        self.assertIn("已撤回", self.context.send_message.await_args.args[1].chain[0])
 
     async def test_cross_midnight_catchup(self):
         self.now = self.now.replace(hour=0, minute=5)

@@ -31,6 +31,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import At, Image
 from astrbot.api.star import Context, Star, StarTools
 
+from . import resets
 from .epic import parse_promotions
 from .rendering import render_cards
 
@@ -40,12 +41,12 @@ except ImportError:  # pragma: no cover
     AstrBotConfig = dict  # type: ignore[misc,assignment]
 
 PLUGIN_NAME = "astrbot_plugin_daily_digest"
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.4.0"
 
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 DEFAULT_60S_API = "https://60s.viki.moe/v2/60s"
 DEFAULT_AIHOT_BASE = "https://aihot.news/api/v1"
-DEFAULT_AIHOT_UA = "aihot-api/2.0.0 astrbot-daily-digest/1.3.0"
+DEFAULT_AIHOT_UA = f"aihot-api/2.0.0 astrbot-daily-digest/{PLUGIN_VERSION}"
 DEFAULT_GOLD_API = "https://push2.eastmoney.com/api/qt/stock/get"
 DEFAULT_EPIC_API = "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions"
 DEFAULT_GOLD_ITEMS = [
@@ -179,6 +180,19 @@ class DailyDigestPlugin(Star):
         self._image_errors: dict[str, float] = {}
 
         self._subs: dict[str, dict[str, Any]] = self._load_subs()
+        self._reset_path = self._data_dir / "reset_subscriptions.json"
+        self._resets = {}
+        for umo, products in self._load_json(self._reset_path, {}).items():
+            if valid_umo(umo) and isinstance(products, dict):
+                self._resets[umo] = {
+                    key: sub for key, sub in products.items()
+                    if key in resets.PRODUCTS and isinstance(sub, dict)
+                    and isinstance(sub.get("since"), (float, int))
+                    and isinstance(sub.get("seen", []), list)
+                    and all(isinstance(item, str) for item in sub.get("seen", []))
+                }
+        self._reset_due: dict[str, float] = {}
+        self._reset_task: asyncio.Task | None = None
         self._state: dict[str, Any] = self._load_json(self._state_path, {})
         if not isinstance(self._state.get("runs"), dict):
             self._state["runs"] = {}
@@ -376,12 +390,73 @@ class DailyDigestPlugin(Star):
         logger.info("[每日资讯] 定时任务已启动")
         while not self._stopping:
             try:
+                if self._resets and (self._reset_task is None or self._reset_task.done()):
+                    self._reset_task = asyncio.create_task(self._poll_resets())
                 await self._check_schedule()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 logger.error("[每日资讯] 定时任务异常：%s", e, exc_info=True)
             await asyncio.sleep(20)
+
+    def _save_resets(self, umo: str, products: dict) -> None:
+        # 在同一事件循环内同步替换快照，中间不让出控制权。
+        sessions = self._resets.copy()
+        if products:
+            sessions[umo] = products
+        else:
+            sessions.pop(umo, None)
+        self._save_json(self._reset_path, sessions)
+        self._resets = sessions
+
+    async def _poll_resets(self) -> None:
+        for key, name in resets.PRODUCTS.items():
+            if time.monotonic() < self._reset_due.get(key, 0):
+                continue
+            targets = {u: p[key] for u, p in self._resets.items() if key in p}
+            if not targets:
+                continue
+            try:
+                data = await self._get_json(
+                    self._aihot_url(f"{key}-resets/recent"), headers=self._aihot_headers()
+                )
+                items = sorted(resets.updates(key, data), key=lambda item: item[1] or 0)
+                for umo, sub in targets.items():
+                    await self._send_resets(umo, key, sub, items)
+            except Exception as e:
+                logger.warning("[每日资讯] %s 重置消息检查失败：%s", name, e)
+            finally:
+                self._reset_due[key] = time.monotonic() + 600
+
+    async def _send_resets(self, umo: str, key: str, sub: dict, items: list) -> None:
+        seen = dict.fromkeys(sub.get("seen", []))
+        for identity, changed, text in items:
+            if self._resets.get(umo, {}).get(key) is not sub:
+                return  # 请求或发送期间已退订或重新订阅
+            if identity in seen:
+                continue
+            # 无时间戳的记录以首次成功读取的快照为基准。
+            historical = changed is not None and changed <= sub["since"]
+            undated_initial = changed is None and "seen" not in sub
+            if historical:
+                continue
+            if undated_initial:
+                seen[identity] = None
+                continue
+            if not await self._send_messages(umo, [text]):
+                continue
+            if self._resets.get(umo, {}).get(key) is not sub:
+                return
+            seen[identity] = None
+            # 成功一条就落盘，下一条发送中途重启也能续发。
+            sub = {**sub, "seen": list(seen)[-512:]}
+            self._save_resets(umo, {**self._resets[umo], key: sub})
+        if self._resets.get(umo, {}).get(key) is sub:
+            # 保留近期标识，避免快照短暂缺项后重复通知。
+            progress = list(seen)[-512:]
+            if progress != sub.get("seen"):
+                updated = {**sub, "seen": progress}
+                self._save_resets(umo, {**self._resets[umo], key: updated})
 
     async def _check_schedule(self) -> None:
         now = self._now()
@@ -1536,6 +1611,41 @@ class DailyDigestPlugin(Star):
         else:
             yield event.plain_result("ℹ️ 本会话当前没有订阅每日资讯。")
 
+    def _reset_names(self, umo: str) -> str:
+        products = self._resets.get(umo, {})
+        return "、".join(v for k, v in resets.PRODUCTS.items() if k in products) or "未订阅"
+
+    def _change_resets(self, event: AstrMessageEvent, subscribe: bool) -> str:
+        umo = event.unified_msg_origin
+        keys = resets.parse_products(event.message_str)
+        if not keys:
+            return "请选择 Codex、Antigravity、Claude、Grok Bot 或全部，多个用空格分隔。"
+        products = self._resets.get(umo, {}).copy()
+        for key in keys:
+            if subscribe:
+                products.setdefault(key, {"since": self._now().timestamp()})
+            else:
+                products.pop(key, None)
+        try:
+            self._save_resets(umo, products)
+        except OSError as e:
+            logger.error("[每日资讯] 保存重置订阅失败：%s", e)
+            return "重置订阅保存失败，原设置未变。请检查数据目录后重试。"
+        if not products:
+            return "本会话已关闭所有 AI 重置提醒。"
+        return f"本会话已订阅 AI 重置提醒：{self._reset_names(umo)}。每 10 分钟检查一次。"
+
+    @filter.command("订阅重置", alias={"订阅AI重置"})
+    async def cmd_subscribe_resets(self, event: AstrMessageEvent):
+        """订阅本会话的 AI 额度重置和发卡消息。"""
+        self._ensure_scheduler()
+        yield event.plain_result(self._change_resets(event, True))
+
+    @filter.command("取消订阅重置", alias={"退订重置", "取消订阅AI重置"})
+    async def cmd_unsubscribe_resets(self, event: AstrMessageEvent):
+        """取消本会话的部分或全部 AI 重置提醒。"""
+        yield event.plain_result(self._change_resets(event, False))
+
     @filter.command("订阅状态", alias={"我的订阅", "资讯订阅"})
     async def cmd_status(self, event: AstrMessageEvent):
         """查看本会话的订阅状态。"""
@@ -1548,7 +1658,8 @@ class DailyDigestPlugin(Star):
             f"{status} 每日资讯\n"
             f"推送时间：{times}（{self._cfg_str('timezone', DEFAULT_TIMEZONE)}）\n"
             f"推送内容：{self._enabled_names()}\n"
-            f"全部推送目标：{total} 个\n"
+            f"每日资讯推送目标：{total} 个\n"
+            f"AI 重置提醒：{self._reset_names(umo)}\n"
             f"本会话标识：{umo}\n"
             f"{'发送 /取消订阅资讯 可退订' if subscribed else '发送 /订阅资讯 立即订阅'}"
         )
@@ -1564,7 +1675,9 @@ class DailyDigestPlugin(Star):
             "/金价 —— 只看今日金价\n"
             "/epic —— Epic 当前及即将限免游戏\n"
             "/订阅资讯 —— 本会话订阅每日推送\n"
-            "/取消订阅资讯 —— 取消订阅\n"
+            "/取消订阅资讯 —— 取消每日资讯\n"
+            "/订阅重置 [产品] —— Codex、Antigravity、Claude、Grok Bot，省略则全部订阅\n"
+            "/退订重置 [产品] —— 省略产品则取消全部重置提醒\n"
             "/订阅状态 —— 查看订阅状态\n"
             "/资讯帮助 —— 显示本帮助\n\n"
             "管理员：/推送资讯 立即向所有订阅目标推送一次"
@@ -1618,6 +1731,13 @@ class DailyDigestPlugin(Star):
             except asyncio.CancelledError:
                 pass
         self._task = None
+        if self._reset_task:
+            self._reset_task.cancel()
+            try:
+                await self._reset_task
+            except asyncio.CancelledError:
+                pass
+            self._reset_task = None
         if self._client is not None:
             await self._client.aclose()
             self._client = None

@@ -135,7 +135,7 @@
   "aihot_ua": {
     "description": "AIHOT 请求 User-Agent",
     "type": "string",
-    "default": "aihot-api/2.0.0 astrbot-daily-digest/1.3.0",
+    "default": "aihot-api/2.0.0 astrbot-daily-digest/1.4.0",
     "hint": "AIHOT 建议请求时带上标识，一般无需修改。"
   },
   "enable_gold": {
